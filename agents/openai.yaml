@@ -1,0 +1,6 @@
+interface:
+  display_name: "WaytoAGI · AI 拆开看"
+  short_description: "用实测或视觉实验讲清 AI，套用底部联名包框，输出双画幅短片和封面"
+  default_prompt: "用 $waytoagi-ai-explainer 做一期《AI 拆开看》，演示这个选题的实际用法，采用底部联名包框，输出 9∶16 和 3∶4 两版。"
+policy:
+  allow_implicit_invocation: true
