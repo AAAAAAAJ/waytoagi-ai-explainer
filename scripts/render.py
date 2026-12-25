@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STUDIO = Path.home() / 'Documents/Codex'
 MASTER = STUDIO / 'AI拆开看/默认包框/透明包框'
 RENDER = {'9x16': (1920, 480), '3x4': (1440, 240)}
+FULL = {'9x16': 1920, '3x4': 1440}
 FPS = 30
 
 
@@ -82,11 +83,40 @@ def assemble(args, ffmpeg, graphics, overlays, output, ratio, title, n, subs):
                f'[header][sub]overlay=0:{y+952}[v]')
     flags = [ffmpeg,'-nostdin','-v','error','-xerror','-n','-i',str(args.video),'-stream_loop','-1','-threads','4','-i',str(framing),
              '-i',str(layout/'title.png'),'-f','concat','-safe','0','-i',str(cues_path)]
+    encode(args, ffmpeg, graphics, output, ratio, title, n, flags, 4, filters)
+
+
+def assemble_full(args, ffmpeg, layers, output, ratio, title, n):
+    # The picture fills the canvas. It is scaled to cover 1080 x 1920, and 3:4 keeps the middle.
+    folder = layers/ratio
+    plan = json.loads((layers/'layers.json').read_text(encoding='utf8'))[ratio]
+    flags = [ffmpeg,'-nostdin','-v','error','-xerror','-n','-i',str(args.video),'-f','concat','-safe','0','-i',str(folder/plan['states'])]
+    filters = [f'[0:v]setpts=PTS-STARTPTS,fps=30,scale=1080:1920:force_original_aspect_ratio=increase:out_color_matrix=bt709:out_range=tv,'
+               f'crop=1080:{FULL[ratio]},setsar=1,format=yuv420p[base]',
+               '[1:v]scale=out_color_matrix=bt709,format=yuva420p[text]','[base][text]overlay=0:0:shortest=1[v0]']
+    count = 2
+    for key in ('title','ending'):
+        if key not in plan: continue
+        item = plan[key]
+        start = item.get('start',0)
+        end = item.get('end',n)
+        length = (end-start)/FPS
+        fade = min(.4,length/2)
+        ease = f'fade=t=in:st=0:d={fade:.3f}:alpha=1' if key=='ending' else f'fade=t=out:st={length-fade:.3f}:d={fade:.3f}:alpha=1'
+        flags += ['-loop','1','-framerate','30','-t',f'{length:.6f}','-i',str(folder/item['file'])]
+        filters += [f'[{count}:v]scale=out_color_matrix=bt709,format=yuva420p,{ease},setpts=PTS+{start/FPS:.6f}/TB[{key}]',
+                    f'[v{count-2}][{key}]overlay=0:0:eof_action=pass[v{count-1}]']
+        count += 1
+    filters.append(f'[v{count-2}]null[v]')
+    encode(args, ffmpeg, layers, output, ratio, title, n, flags, count, ';'.join(filters))
+
+
+def encode(args, ffmpeg, graphics, output, ratio, title, n, flags, audio_input, filters):
     if args.audio:
         flags.extend(['-i',str(args.audio)])
     flags.extend(['-filter_complex_threads','3','-filter_complex',filters,'-map','[v]'])
     if not args.silent:
-        flags += ['-map','4:a:0' if args.audio else '0:a:0?','-c:a','aac','-ar','48000','-b:a','192k']
+        flags += ['-map',f'{audio_input}:a:0' if args.audio else '0:a:0?','-c:a','aac','-ar','48000','-b:a','192k']
     dest = output/f'{args.name}-{ratio}.mp4'
     staging = graphics.parent/dest.name
     flags += ['-t',str(n/FPS),'-c:v','libx264','-crf','16','-preset','veryfast','-threads','6','-r','30',
@@ -109,13 +139,14 @@ def assemble(args, ffmpeg, graphics, overlays, output, ratio, title, n, subs):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('video',type=Path,help='未叠加包框的画面，推荐 956 × 956')
+    p.add_argument('video',type=Path,help='不含文字层的画面，包框版推荐 956 × 956，满屏版推荐 1080 × 1920')
     p.add_argument('timeline',type=Path,help='30 fps 帧时间线 JSON')
     p.add_argument('out',type=Path,help='尚不存在的单期输出目录')
     p.add_argument('--name',default='AI拆开看',help='成片文件名前缀')
     p.add_argument('--episode',help='已确认的期号')
     p.add_argument('--ratio',choices=['both',*RENDER],default='both')
-    p.add_argument('--cover',type=Path,help='封面方图')
+    p.add_argument('--layout',choices=['frame','full'],default='frame',help='frame 为包框版，full 为满屏版')
+    p.add_argument('--cover',type=Path,help='封面主图，包框版用方图，满屏版用 1080 × 1920')
     p.add_argument('--frames-dir',type=Path,help='含动态包框的目录')
     audio=p.add_mutually_exclusive_group()
     audio.add_argument('--audio',type=Path,help='以成品混音替换视频原声')
@@ -129,8 +160,10 @@ def main():
     title,n,subs=read_timeline(args.timeline)
     ffmpeg=ffmpeg_path()
     ratios=list(RENDER) if args.ratio=='both' else [args.ratio]
+    full=args.layout=='full'
+    if full and args.frames_dir: p.error('满屏版不使用动态包框，请去掉 --frames-dir。')
     frame_dir=args.frames_dir or MASTER
-    need_frames=any(not (frame_dir/f'动态包框-{r}.mov').is_file() for r in ratios)
+    need_frames=not full and any(not (frame_dir/f'动态包框-{r}.mov').is_file() for r in ratios)
     if need_frames and args.frames_dir: p.error('指定目录中缺少所选比例的动态包框。')
     work=args.out/'work'
     output=args.out/'export'
@@ -138,19 +171,26 @@ def main():
     work.mkdir(); output.mkdir()
     layers=work/'layers'
     node=shutil.which('node') or 'node'
-    gfx=[node,str(ROOT/'scripts/graphics.cjs'),str(args.timeline),str(layers)]
-    if args.cover: gfx.append(str(args.cover))
+    gfx=[node,str(ROOT/'scripts'/('overlay.cjs' if full else 'graphics.cjs')),str(args.timeline),str(layers)]
+    if args.cover: gfx += ['--cover',str(args.cover)] if full else [str(args.cover)]
     if args.ratio != 'both': gfx.extend(['--ratio',args.ratio])
-    sp.run(gfx,check=True)
+    try: sp.run(gfx,check=True)
+    except sp.CalledProcessError:
+        # Nothing is rendered yet. Drop the empty folders so the same command can run again.
+        for d in (work,output,args.out):
+            try: d.rmdir()
+            except OSError: pass
+        raise
     if need_frames:
         frame_dir=work/'frames'
         sp.run([node,str(ROOT/'scripts/frames.cjs'),str(frame_dir)],env=dict(os.environ,FFMPEG=ffmpeg),check=True)
     for r in ratios:
-        assemble(args,ffmpeg,layers,frame_dir,output,r,title,n,subs)
+        if full: assemble_full(args,ffmpeg,layers,output,r,title,n)
+        else: assemble(args,ffmpeg,layers,frame_dir,output,r,title,n,subs)
     if subs:
         text=''.join(f"{i}\n{stamp(s['start'])} --> {stamp(s['end'])}\n{s['text']}\n\n" for i,s in enumerate(subs,1))
         (output/(args.name+'.srt')).write_text(text,encoding='utf-8-sig')
-    if args.cover:
+    if args.cover and not full:
         shutil.copyfile(layers/'封面-可编辑.html',output/'封面-可编辑.html')
 
 
